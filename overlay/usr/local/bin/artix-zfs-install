@@ -1,0 +1,106 @@
+#!/bin/bash
+set -euo pipefail
+MNT=/mnt/zfsinst
+PKGDIR=/usr/share/zfs-pkgs
+
+[ "$(id -u)" = 0 ] || { echo "Запусти от root (sudo -i)"; exit 1; }
+[ -d /sys/firmware/efi ] || { echo "Нужна загрузка в UEFI-режиме"; exit 1; }
+modprobe zfs
+
+echo "Диски:"
+lsblk -dno NAME,SIZE,MODEL,TRAN | grep -v -E '^(loop|sr|fd)' || true
+read -rp "Имя диска для установки (например sdb): " d
+DISK=/dev/$d
+[ -b "$DISK" ] || { echo "Нет такого диска"; exit 1; }
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS "$DISK"
+if lsblk -no MOUNTPOINTS "$DISK" | grep -q .; then echo "На диске что-то смонтировано"; exit 1; fi
+echo "ВСЁ на $DISK будет СТЁРТО."
+read -rp "Для подтверждения введи имя диска ещё раз: " c
+[ "$c" = "$d" ] || { echo "Отмена"; exit 1; }
+
+read -rp "Имя пула [zint] (не используй zroot и имена других своих пулов): " POOL; POOL=${POOL:-zint}
+read -rp "Имя хоста [artixzfs]: " HOST; HOST=${HOST:-artixzfs}
+read -rp "Часовой пояс [Europe/Kyiv]: " TZN; TZN=${TZN:-Europe/Kyiv}
+read -rp "Имя пользователя: " USERN
+read -rsp "Пароль (для пользователя и root): " PASS; echo
+
+case "$DISK" in *[0-9]) P=p ;; *) P= ;; esac
+EFI=${DISK}${P}1
+ZP=${DISK}${P}2
+
+wipefs -a "$DISK"
+sfdisk "$DISK" << 'EOP'
+label: gpt
+size=512MiB, type=U
+type=6A85CF4D-1DD2-11B2-99A6-080020736631
+EOP
+udevadm settle; sleep 2
+
+if zpool import 2>/dev/null | grep -q "pool: ${POOL}\$"; then
+  echo "Пул с именем $POOL уже есть на другом диске. Выбери другое имя."; exit 1
+fi
+
+mkdir -p $MNT
+zpool create -f -o ashift=12 -o autotrim=on \
+ -o compatibility=openzfs-2.2-linux \
+ -O compression=lz4 -O acltype=posixacl -O xattr=sa -O relatime=on \
+ -m none -R $MNT $POOL "$ZP"
+zfs create -o mountpoint=none $POOL/ROOT
+zfs create -o mountpoint=/ -o canmount=noauto $POOL/ROOT/artix
+zpool set bootfs=$POOL/ROOT/artix $POOL
+zfs mount $POOL/ROOT/artix
+zfs create -o mountpoint=/home $POOL/home
+wipefs -a "$EFI"; mkfs.vfat -F32 -n ZBM "$EFI"; udevadm settle; sleep 1
+mkdir -p $MNT/boot/efi
+mount -t vfat "$EFI" $MNT/boot/efi
+
+basestrap $MNT base base-devel openrc elogind-openrc connman connman-openrc iptables nano vi sudo curl < <(yes '')
+basestrap $MNT linux-lts linux-lts-headers dkms mkinitcpio dosfstools linux-firmware efibootmgr < <(yes '')
+
+zgenhostid -f -o $MNT/etc/hostid 0x00bab10c
+cp $PKGDIR/*.pkg.tar.zst $MNT/root/
+echo "UUID=$(blkid -s UUID -o value "$EFI") /boot/efi vfat umask=0022,fmask=0022,dmask=0022 0 1" >> $MNT/etc/fstab
+echo "$HOST" > $MNT/etc/hostname
+ln -sf /usr/share/zoneinfo/$TZN $MNT/etc/localtime
+echo "en_US.UTF-8 UTF-8" >> $MNT/etc/locale.gen
+echo "LANG=en_US.UTF-8" > $MNT/etc/locale.conf
+mv $MNT/etc/mkinitcpio.conf $MNT/etc/mkinitcpio.conf.original
+echo 'HOOKS=(base udev modconf block keyboard zfs filesystems)' > $MNT/etc/mkinitcpio.conf
+
+cat > $MNT/root/inst2.sh << 'EOF2'
+set -e
+pacman -U --noconfirm /root/zfs-utils-*.pkg.tar.zst /root/zfs-dkms-*.pkg.tar.zst
+rm -f /root/zfs-*.pkg.tar.zst
+cat > /etc/init.d/zfs-mount << 'EOF3'
+#!/usr/bin/openrc-run
+
+start() {
+/usr/bin/zfs mount -a
+}
+EOF3
+chmod +x /etc/init.d/zfs-mount
+rc-update add zfs-mount boot
+rc-update add elogind boot
+rc-update add connmand default
+locale-gen
+mkinitcpio -P
+useradd -m -G wheel -s /bin/bash "$USERN"
+echo "root:$PASS" | chpasswd
+echo "$USERN:$PASS" | chpasswd
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel
+chmod 440 /etc/sudoers.d/wheel
+EOF2
+artix-chroot $MNT env USERN="$USERN" PASS="$PASS" bash /root/inst2.sh
+rm -f $MNT/root/inst2.sh
+
+zfs set org.zfsbootmenu:commandline="quiet rw" $POOL/ROOT
+mkdir -p $MNT/boot/efi/EFI/BOOT
+curl -fL -o /tmp/zbm.efi https://get.zfsbootmenu.org/efi
+command -v objcopy >/dev/null || pacman -Sy --noconfirm binutils
+zbm-kcl -a "zbm.prefer=${POOL}!!" -o $MNT/boot/efi/EFI/BOOT/BOOTX64.EFI /tmp/zbm.efi
+
+zfs snapshot -r $POOL/ROOT/artix@clean-base
+sync
+umount $MNT/boot/efi
+zpool export $POOL
+echo "Готово. Выключи компьютер, достань установочную флешку и загрузись с диска."
